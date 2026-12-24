@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>라즈베리파이 LED 제어</title>
+<style>
+  :root { --bg:#f3f5f4; --card:#fff; --ink:#1c2421; --sub:#5b6762; --line:#d5dcd9; --main:#17614a; --err:#b3261e; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#121614; --card:#1c2220; --ink:#e9efec; --sub:#a0ada8; --line:#37413d; --main:#2c8a6a; --err:#ff9a92; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.5 system-ui,"Malgun Gothic",sans-serif; }
+  main { max-width:560px; margin:0 auto; padding:24px 16px 48px; }
+  h1 { font-size:1.5rem; margin:0 0 4px; }
+  h2 { font-size:1.05rem; margin:0 0 12px; }
+  p { margin:0 0 16px; color:var(--sub); }
+  section { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; margin-bottom:16px; }
+  label { display:block; font-size:.9rem; margin-bottom:12px; }
+  input { display:block; width:100%; margin-top:4px; padding:10px; font:inherit; color:inherit; background:var(--bg); border:1px solid var(--line); border-radius:8px; }
+  button { font:inherit; padding:10px 16px; border-radius:8px; border:1px solid var(--line); background:var(--card); color:var(--ink); cursor:pointer; }
+  button.main { background:var(--main); border-color:var(--main); color:#fff; }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  :focus-visible { outline:3px solid var(--main); outline-offset:2px; }
+  #msg, #pubmsg { margin:12px 0 0; min-height:1.5em; }
+  #msg.err, #pubmsg.err { color:var(--err); }
+  .led { display:flex; align-items:center; gap:12px; padding:12px 0; border-top:1px solid var(--line); }
+  .led:first-of-type { border-top:0; }
+  .dot { width:22px; height:22px; border-radius:50%; border:2px solid var(--c); flex:none; }
+  .led.on .dot { background:var(--c); box-shadow:0 0 14px var(--c); }
+  .name { flex:1; }
+  .state { color:var(--sub); font-size:.9rem; display:block; }
+  .all { display:flex; gap:8px; margin-top:12px; }
+  .all button { flex:1; }
+</style>
+</head>
+<body>
+<main>
+  <h1>라즈베리파이 LED 제어</h1>
+  <p id="pi">라즈베리파이: 확인 전</p>
+
+  <section>
+    <h2>브로커 연결</h2>
+    <form id="form">
+      <label>주소 <input id="url" required spellcheck="false" placeholder="wss://내도메인:8884"></label>
+      <label>사용자 이름 <input id="user" required autocomplete="username" spellcheck="false"></label>
+      <label>비밀번호 <input id="pass" type="password" required autocomplete="current-password"></label>
+      <button class="main" id="connect">연결</button>
+      <button type="button" id="disconnect" disabled>연결 끊기</button>
+    </form>
+    <p id="msg" role="status">연결 안 됨</p>
+  </section>
+
+  <section>
+    <h2>LED</h2>
+    <div id="leds"></div>
+    <div class="all">
+      <button type="button" data-all="ON" disabled>모두 켜기</button>
+      <button type="button" data-all="OFF" disabled>모두 끄기</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>토픽에 직접 보내기</h2>
+    <form id="pubform">
+      <label>토픽 <input id="topic" required spellcheck="false" autocapitalize="off" placeholder="예: pi/led/red/set"></label>
+      <label>메시지 <input id="payload" spellcheck="false" autocapitalize="off" placeholder="예: ON"></label>
+      <button class="main" id="publish" disabled>보내기</button>
+    </form>
+    <p id="pubmsg" role="status"></p>
+  </section>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.18.1/dist/mqtt.min.js"
+        integrity="sha384-gf4djWDygxMaQPbjYqXMQ5debULwSwvKASjpxbwePfeJXOWp/h4naSWT4LEX5FwM"
+        crossorigin="anonymous"></script>
+<script>
+// ===== 설정 (led_client.py와 같아야 함) =====
+// 주의: 이 파일은 누구나 볼 수 있어 아래 계정도 공개됩니다.
+// 브로커 ACL로 권한을 제한한 계정만 적으세요.
+const DEFAULT_URL = "wss://152-69-235-4.sslip.io:8884";
+const DEFAULT_USER = "ozo";
+const DEFAULT_PASS = "5555";
+const BASE = "pi/led";
+const LEDS = [
+  { id: "red",    name: "빨강", color: "#e5392f" },
+  { id: "yellow", name: "노랑", color: "#e8b010" },
+  { id: "green",  name: "초록", color: "#1fa34f" },
+];
+// ============================================
+
+const $ = id => document.getElementById(id);
+const state = {};                // 라즈베리파이가 알려준 실제 상태
+let client = null, piOnline = false;
+
+for (const led of LEDS) {
+  const row = document.createElement("div");
+  row.className = "led";
+  row.id = "led-" + led.id;
+  row.style.setProperty("--c", led.color);
+  row.innerHTML = '<span class="dot"></span><span class="name"></span><button type="button" disabled>켜기</button>';
+  row.querySelector(".name").textContent = led.name;
+  const s = document.createElement("span");
+  s.className = "state";
+  row.querySelector(".name").append(s);
+  row.querySelector("button").onclick = () => send(led.id, state[led.id] === "ON" ? "OFF" : "ON");
+  $("leds").append(row);
+}
+
+$("user").value = DEFAULT_USER;
+$("pass").value = DEFAULT_PASS;
+// 주소와 토픽만 기억한다
+try {
+  $("url").value = localStorage.getItem("mqtt-url") || DEFAULT_URL;
+  $("topic").value = localStorage.getItem("mqtt-topic") || "";
+} catch { $("url").value = DEFAULT_URL; }
+
+function message(text, isError = false, id = "msg") {
+  $(id).textContent = text;
+  $(id).className = isError ? "err" : "";
+}
+
+function render() {
+  const connected = !!client && client.connected;
+  const ready = connected && piOnline;
+  $("connect").disabled = !!client;
+  $("disconnect").disabled = !client;
+  $("publish").disabled = !connected;
+  $("pi").textContent = "라즈베리파이: " + (!connected ? "확인 전" : piOnline ? "온라인" : "오프라인");
+  for (const led of LEDS) {
+    const row = $("led-" + led.id), on = state[led.id] === "ON";
+    row.classList.toggle("on", ready && on);
+    row.querySelector(".state").textContent = !ready || !state[led.id] ? "상태 모름" : on ? "켜짐" : "꺼짐";
+    const b = row.querySelector("button");
+    b.textContent = on ? "끄기" : "켜기";
+    b.setAttribute("aria-label", led.name + " " + b.textContent);
+    b.disabled = !ready;
+  }
+  document.querySelectorAll("[data-all]").forEach(b => b.disabled = !ready);
+}
+
+function send(id, value) {
+  client.publish(`${BASE}/${id}/set`, value, { qos: 1 }, e => e && message("전송 실패: " + e.message, true));
+}
+document.querySelectorAll("[data-all]").forEach(b =>
+  b.onclick = () => LEDS.forEach(l => send(l.id, b.dataset.all)));
+
+$("pubform").onsubmit = ev => {
+  ev.preventDefault();
+  if (!client || !client.connected) return;
+  const topic = $("topic").value.trim(), payload = $("payload").value;
+  if (!topic || /[+#]/.test(topic))
+    return message("보낼 토픽에는 + 와 # 을 쓸 수 없습니다.", true, "pubmsg");
+  try { localStorage.setItem("mqtt-topic", topic); } catch {}
+  client.publish(topic, payload, { qos: 1 }, e => e
+    ? message("전송 실패: " + e.message, true, "pubmsg")
+    : message(`${new Date().toLocaleTimeString()} 보냄: ${topic} → ${payload}`, false, "pubmsg"));
+};
+
+function close(text, isError) {
+  if (client) client.end(true);
+  client = null;
+  piOnline = false;
+  message(text, isError);
+  render();
+}
+
+$("disconnect").onclick = () => close("연결 안 됨");
+
+$("form").onsubmit = ev => {
+  ev.preventDefault();
+  if (client) return;
+  const url = $("url").value.trim();
+  if (location.protocol === "https:" && !url.startsWith("wss://"))
+    return message("HTTPS 페이지에서는 wss:// 주소만 쓸 수 있습니다.", true);
+  if (!/^wss?:\/\//.test(url))
+    return message("주소는 wss://로 시작해야 합니다.", true);
+  if (!window.mqtt) return message("MQTT 라이브러리를 불러오지 못했습니다.", true);
+  try {
+    localStorage.setItem("mqtt-url", url);
+  } catch {}
+
+  message("연결 중...");
+  let c;
+  try {
+    c = mqtt.connect(url, {
+      username: $("user").value,
+      password: $("pass").value,
+      clientId: "web_" + Math.random().toString(16).slice(2, 10),
+      connectTimeout: 8000,
+      reconnectPeriod: 3000,
+    });
+  } catch (e) { return message("주소가 잘못됐습니다: " + e.message, true); }
+  client = c;
+  render();
+
+  c.on("connect", () => {
+    message("연결됨");
+    c.subscribe([`${BASE}/status`, `${BASE}/+/state`], { qos: 1 }, (e, granted) => {
+      if (client !== c) return;
+      if (e || (granted || []).some(g => g.qos >= 128)) message("구독이 거부됐습니다. ACL을 확인하세요.", true);
+    });
+    render();
+  });
+  c.on("message", (topic, payload) => {
+    if (client !== c) return;
+    const text = payload.toString();
+    if (topic === `${BASE}/status`) piOnline = text === "online";
+    else state[topic.split("/").at(-2)] = text;
+    render();
+  });
+  c.on("error", e => {
+    if (client !== c) return;
+    if (e.code === 4 || e.code === 5) close("로그인 실패: 사용자 이름이나 비밀번호를 확인하세요.", true);
+    else message("오류: " + e.message, true);
+  });
+  c.on("close", () => {
+    if (client !== c) return;
+    piOnline = false;
+    message("서버에 연결할 수 없어 다시 시도 중입니다. 주소, 포트, 인증서를 확인하세요.", true);
+    render();
+  });
+};
+
+render();
+</script>
+</body>
+</html>
